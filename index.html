@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Binance RSI Divergence Scanner</title>
+<script src="https://s3.tradingview.com/tv.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b0e14;color:#fff;font-family:Arial}
+header{background:#181a20;padding:17px;border-bottom:1px solid #333}
+h2{color:#fcd535;font-size:19px;margin:0}
+.sub{color:#aaa;font-size:12px;margin-top:7px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding:12px}
+.stat{background:#181a20;padding:12px;border-radius:8px;font-size:12px;color:#aaa}
+.stat b{display:block;color:#fcd535;font-size:21px;margin-top:6px}
+.controls{display:flex;gap:8px;padding:0 12px 12px}
+button{background:#fcd535;border:0;border-radius:6px;padding:12px;font-weight:bold}
+.controls button{flex:1}
+#status{padding:10px 12px;color:#aaa;font-size:12px}
+.main{padding:12px}
+h3{color:#fcd535;font-size:16px}
+.coin{background:#181a20;border:1px solid #30343b;border-radius:8px;padding:13px;margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.coin small{color:#aaa;display:block;margin-top:7px;font-size:11px}
+.coin button{padding:9px;font-size:11px}
+.buy{color:#00d68f;font-weight:bold}
+#chart{height:470px;width:100%;margin-top:15px}
+.empty{padding:20px;text-align:center;color:#888;background:#181a20;border-radius:8px}
+</style>
+</head>
+<body>
+
+<header>
+<h2>BINANCE RSI BULLISH SCANNER</h2>
+<div class="sub">LIVE LOWER LOW + RSI HIGHER LOW | 1 HOUR</div>
+</header>
+
+<div class="stats">
+<div class="stat">TOTAL COINS<b id="total">0</b></div>
+<div class="stat">SCANNED<b id="scanned">0</b></div>
+<div class="stat">BUY SIGNALS<b id="signals">0</b></div>
+</div>
+
+<div class="controls">
+<button onclick="startScanner()">START SCAN</button>
+<button onclick="stopScanner()">STOP</button>
+</div>
+
+<div id="status">Ready to scan Binance...</div>
+
+<div class="main">
+<h3>BUY SIGNALS</h3>
+<div id="results">
+<div class="empty">Waiting for signals...</div>
+</div>
+
+<h3>TRADINGVIEW CHART</h3>
+<div id="chart"></div>
+</div>
+
+<script>
+const API="https://api.binance.com/api/v3";
+
+let running=false;
+let symbols=[];
+let signalMap=new Map();
+let scanned=0;
+
+const RSI_MIN=25;
+const RSI_MAX=40;
+const LEFT=3;
+const RIGHT=3;
+
+// RSI 14 Wilder
+function calculateRSI(closes,period=14){
+
+ let result=Array(closes.length).fill(null);
+
+ if(closes.length<=period)return result;
+
+ let gain=0;
+ let loss=0;
+
+ for(let i=1;i<=period;i++){
+  let change=closes[i]-closes[i-1];
+  if(change>0)gain+=change;
+  else loss-=change;
+ }
+
+ let avgGain=gain/period;
+ let avgLoss=loss/period;
+
+ result[period]=avgLoss===0?100:
+ 100-(100/(1+avgGain/avgLoss));
+
+ for(let i=period+1;i<closes.length;i++){
+
+  let change=closes[i]-closes[i-1];
+
+  avgGain=(avgGain*(period-1)+Math.max(change,0))/period;
+  avgLoss=(avgLoss*(period-1)+Math.max(-change,0))/period;
+
+  result[i]=avgLoss===0?100:
+ 100-(100/(1+avgGain/avgLoss));
+ }
+
+ return result;
+}
+
+// MAIN STRATEGY
+function detectSignal(candles){
+
+ const closes=candles.map(c=>Number(c[4]));
+ const lows=candles.map(c=>Number(c[3]));
+ const opens=candles.map(c=>Number(c[1]));
+
+ const rsi=calculateRSI(closes);
+
+ const last=candles.length-1;
+
+ const currentPriceLow=lows[last];
+ const currentRSI=rsi[last];
+
+ // RSI must be between 25 and 40
+ if(currentRSI===null ||
+    currentRSI<RSI_MIN ||
+    currentRSI>RSI_MAX){
+  return null;
+ }
+
+ let pivots=[];
+
+ // Find confirmed previous price swing lows
+ for(let i=LEFT;i<last-RIGHT;i++){
+
+  if(rsi[i]===null)continue;
+
+  let isLow=true;
+
+  for(let j=1;j<=LEFT;j++){
+   if(lows[i]>=lows[i-j]){
+    isLow=false;
+    break;
+   }
+  }
+
+  for(let j=1;j<=RIGHT;j++){
+   if(lows[i]>lows[i+j]){
+    isLow=false;
+    break;
+   }
+  }
+
+  if(isLow){
+   pivots.push({
+    index:i,
+    price:lows[i],
+    rsi:rsi[i]
+   });
+  }
+ }
+
+ if(pivots.length===0)return null;
+
+ const previous=pivots[pivots.length-1];
+
+ // MARKET MUST MAKE LOWER LOW
+ if(currentPriceLow>=previous.price){
+  return null;
+ }
+
+ // RSI MUST MAKE HIGHER LOW
+ if(currentRSI<=previous.rsi){
+  return null;
+ }
+
+ // BODY CROSS FILTER
+ // No intermediate candle body may go below previous low
+ for(let i=previous.index+1;i<last;i++){
+
+  const bodyHigh=Math.max(opens[i],closes[i]);
+  const bodyLow=Math.min(opens[i],closes[i]);
+
+  if(bodyLow<previous.price){
+   return null;
+  }
+ }
+
+ // ALL CONDITIONS PASSED
+ return {
+  price:currentPriceLow,
+  rsi:currentRSI,
+  previousPrice:previous.price,
+  previousRSI:previous.rsi
+ };
+}
+
+// GET BINANCE SPOT USDT COINS
+async function getSymbols(){
+
+ const response=await fetch(API+"/exchangeInfo");
+
+ if(!response.ok)throw Error("Binance connection failed");
+
+ const data=await response.json();
+
+ return data.symbols.filter(s=>
+  s.status==="TRADING" &&
+  s.quoteAsset==="USDT" &&
+  s.isSpotTradingAllowed &&
+  !/(UP|DOWN|BULL|BEAR)USDT$/.test(s.symbol)
+ ).map(s=>s.symbol);
+}
+
+// SCAN ONE COIN
+async function scanCoin(symbol){
+
+ try{
+
+  const response=await fetch(
+   API+"/klines?symbol="+symbol+
+   "&interval=1h&limit=100"
+  );
+
+  if(!response.ok)return;
+
+  const candles=await response.json();
+
+  const signal=detectSignal(candles);
+
+  if(signal){
+   signalMap.set(symbol,signal);
+  }else{
+   signalMap.delete(symbol);
+  }
+
+ }catch(error){
+  // Ignore individual coin errors
+ }
+}
+
+// DISPLAY SIGNALS
+function renderSignals(){
+
+ const box=document.getElementById("results");
+
+ document.getElementById("signals").textContent=signalMap.size;
+
+ box.innerHTML="";
+
+ if(signalMap.size===0){
+  box.innerHTML='<div class="empty">No BUY signals found. Scanning...</div>';
+  return;
+ }
+
+ for(const [symbol,s] of signalMap){
+
+  const div=document.createElement("div");
+  div.className="coin";
+
+  const info=document.createElement("div");
+
+  const name=document.createElement("strong");
+  name.className="buy";
+  name.textContent=symbol;
+
+  const details=document.createElement("small");
+  details.textContent=
+   "RSI: "+s.rsi.toFixed(2)+
+   " | Previous RSI: "+s.previousRSI.toFixed(2);
+
+  info.append(name,details);
+
+  const button=document.createElement("button");
+  button.textContent="OPEN CHART";
+  button.onclick=()=>openChart(symbol);
+
+  div.append(info,button);
+  box.appendChild(div);
+ }
+}
+
+// OPEN TRADINGVIEW CHART
+function openChart(symbol){
+
+ const chart=document.getElementById("chart");
+ chart.innerHTML="";
+
+ new TradingView.widget({
+  autosize:true,
+  symbol:"BINANCE:"+symbol,
+  interval:"60",
+  timezone:"Asia/Karachi",
+  theme:"dark",
+  style:"1",
+  locale:"en",
+  enable_publishing:false,
+  allow_symbol_change:true,
+  hide_volume:true,
+  container_id:"chart",
+  studies:["RSI@tv-basicstudies"]
+ });
+}
+
+// MAIN SCANNER
+async function startScanner(){
+
+ if(running)return;
+
+ running=true;
+
+ document.getElementById("status").textContent=
+ "Connecting to Binance...";
+
+ try{
+
+  symbols=await getSymbols();
+
+  document.getElementById("total").textContent=
+   symbols.length;
+
+  while(running){
+
+   scanned=0;
+
+   for(let i=0;i<symbols.length && running;i+=10){
+
+    const batch=symbols.slice(i,i+10);
+
+    await Promise.all(batch.map(scanCoin));
+
+    scanned+=batch.length;
+
+    document.getElementById("scanned").textContent=scanned;
+
+    renderSignals();
+
+    document.getElementById("status").textContent=
+     "Scanning Binance... "+scanned+"/"+symbols.length;
+
+    await new Promise(resolve=>setTimeout(resolve,150));
+   }
+
+   if(running){
+    document.getElementById("status").textContent=
+     "Scan completed. Next scan in 30 seconds.";
+
+    for(let i=0;i<30 && running;i++){
+     await new Promise(resolve=>setTimeout(resolve,1000));
+    }
+   }
+  }
+
+ }catch(error){
+
+  document.getElementById("status").textContent=
+   "ERROR: "+error.message;
+
+  running=false;
+ }
+}
+
+function stopScanner(){
+
+ running=false;
+
+ document.getElementById("status").textContent=
+ "Scanner stopped.";
+}
+
+</script>
+</body>
+</html>
